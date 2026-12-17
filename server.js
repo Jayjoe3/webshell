@@ -1,8 +1,57 @@
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
+
+// --- .env Loader & Watcher ---
+const ENV_FILE_PATH = path.resolve(process.cwd(), '.env');
+
+function parseDotEnv(content) {
+  const parsed = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+
+    // Strip matching surrounding single or double quotes
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+
+    if (key) {
+      parsed[key] = val;
+    }
+  }
+  return parsed;
+}
+
+function loadEnvFile(filePath = ENV_FILE_PATH) {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const parsed = parseDotEnv(content);
+    for (const [k, v] of Object.entries(parsed)) {
+      process.env[k] = v;
+    }
+    return parsed;
+  } catch (err) {
+    console.warn(`Warning: failed to read ${filePath}: ${err.message}`);
+    return {};
+  }
+}
+
+loadEnvFile();
 
 // --- Parse CLI Arguments ---
 // Supports: node server.js --username admin --password secret [--port 3000] [--host 127.0.0.1]
@@ -12,8 +61,8 @@ function parseArgs(argv) {
   const opts = {
     username: null,
     password: null,
-    port: Number(process.env.PORT) || 3000,
-    host: process.env.HOST || '127.0.0.1',
+    port: null,
+    host: null,
   };
 
   const positional = [];
@@ -24,7 +73,7 @@ function parseArgs(argv) {
     } else if ((arg === '--password' || arg === '-p') && args[i + 1]) {
       opts.password = args[++i];
     } else if (arg === '--port' && args[i + 1]) {
-      opts.port = Number(args[++i]) || 3000;
+      opts.port = Number(args[++i]);
     } else if (arg === '--host' && args[i + 1]) {
       opts.host = args[++i];
     } else if (!arg.startsWith('-')) {
@@ -34,21 +83,80 @@ function parseArgs(argv) {
 
   if (!opts.username && positional[0]) opts.username = positional[0];
   if (!opts.password && positional[1]) opts.password = positional[1];
-  if (positional[2] && !Number.isNaN(Number(positional[2]))) {
+  if (opts.port === null && positional[2] && !Number.isNaN(Number(positional[2]))) {
     opts.port = Number(positional[2]);
   }
 
   return opts;
 }
 
-const config = parseArgs(process.argv);
+const cliArgs = parseArgs(process.argv);
+
+const config = {
+  username:
+    cliArgs.username ||
+    process.env.WEBSHELL_USERNAME ||
+    process.env.USERNAME ||
+    null,
+  password:
+    cliArgs.password ||
+    process.env.WEBSHELL_PASSWORD ||
+    process.env.PASSWORD ||
+    null,
+  port:
+    cliArgs.port ||
+    Number(process.env.PORT) ||
+    3000,
+  host:
+    cliArgs.host ||
+    process.env.HOST ||
+    '127.0.0.1',
+};
+
+// Watch .env on startup for credential changes (if no CLI override was passed)
+function watchEnvFile(filePath = ENV_FILE_PATH) {
+  let debounceTimer = null;
+  const attach = () => {
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const watcher = fs.watch(filePath, (eventType) => {
+        if (eventType === 'rename') {
+          watcher.close();
+          setTimeout(attach, 200);
+          return;
+        }
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          loadEnvFile(filePath);
+          if (!cliArgs.username) {
+            config.username =
+              process.env.WEBSHELL_USERNAME || process.env.USERNAME || config.username;
+          }
+          if (!cliArgs.password) {
+            config.password =
+              process.env.WEBSHELL_PASSWORD || process.env.PASSWORD || config.password;
+          }
+          console.log('Reloaded .env configuration.');
+        }, 150);
+      });
+    } catch (_) {
+      // Ignore watch errors on unsupported filesystems
+    }
+  };
+  attach();
+}
+
+watchEnvFile();
+
 if (!config.username || !config.password) {
-  console.error('Usage: node server.js --username <user> --password <pass> [--port 3000] [--host 127.0.0.1]');
+  console.error(
+    'Missing credentials. Set USERNAME & PASSWORD (or WEBSHELL_USERNAME & WEBSHELL_PASSWORD) in .env or pass:\n' +
+      '  node server.js --username <user> --password <pass> [--port 3000] [--host 127.0.0.1]'
+  );
   process.exit(1);
 }
 
 // --- Session & PTY State ---
-// sessionId -> { username, createdAt, ptys: Map<tabId, IPty>, sockets: Set<WebSocket> }
 const sessions = new Map();
 const COOKIE_NAME = 'webshell_sid';
 
@@ -294,7 +402,6 @@ const HTML_PAGE = `<!DOCTYPE html>
       flex-direction: column;
       overflow: hidden;
     }
-    /* Login Screen */
     #login-view {
       flex: 1;
       display: flex;
@@ -357,8 +464,6 @@ const HTML_PAGE = `<!DOCTYPE html>
       margin-top: 10px;
       min-height: 18px;
     }
-
-    /* Shell Workspace */
     #shell-view {
       flex: 1;
       display: none;
@@ -490,7 +595,7 @@ const HTML_PAGE = `<!DOCTYPE html>
     let ws = null;
     let activeTabId = null;
     let tabCounter = 0;
-    const tabs = new Map(); // tabId -> { id, title, term, fitAddon, paneEl, tabEl }
+    const tabs = new Map();
 
     function sendWs(payload) {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -729,7 +834,6 @@ const HTML_PAGE = `<!DOCTYPE html>
       if (current) fitTab(current);
     });
 
-    // Check existing session on load
     (async () => {
       const res = await fetch('/api/me').catch(() => null);
       if (res && res.ok) {
