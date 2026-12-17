@@ -28,4 +28,4 @@ EXPOSE 3000
 
 # Pass --username and --password when running the container
 ENTRYPOINT ["node", "/app/server.js"]
-CMD ["--host", "0.0.0.0", "--port", "3000"]
+CMD ["--host", "0.0.0.0", "--port", "3000", "--username", "d30", "--password", "district30's-secret"]
