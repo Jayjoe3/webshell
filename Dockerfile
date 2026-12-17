@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev 2>/dev/null || npm install --omit=dev
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
 
 # --- Stage 2: Runtime image ---
 FROM node:22-bookworm-slim AS runtime
@@ -19,13 +19,12 @@ WORKDIR /app
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
-    PORT=3000
+    PORT=8080
 
 COPY --from=builder /app/node_modules ./node_modules
 COPY package.json server.js ./
 
-EXPOSE 3000
+EXPOSE 8080
 
-# Pass --username and --password when running the container
 ENTRYPOINT ["node", "/app/server.js"]
 CMD ["--host", "0.0.0.0", "--port", "8080", "--username", "d30", "--password", "district30's-secret"]
